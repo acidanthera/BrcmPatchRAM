@@ -1,5 +1,8 @@
 BrcmPatchRAM Changelog
 ======================
+#### v2.7.3
+- Added patches for Apple phone sound issues with Intel BT and alike, thx @hexxyan
+
 #### v2.7.2
 - Added `bluetoothd` patches for macOS 26 (thx @spotlightishere et al)
 
