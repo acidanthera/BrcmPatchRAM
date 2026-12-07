@@ -229,9 +229,40 @@ static bool shouldPatchAddress = false;
 static bool shouldPatchNvramCheck = false;
 static bool shouldPatchA2DPCheck = false;
 static bool loggedA2DPCheckMiss = false;
+static bool shouldPatchCsrPublicAddress = false;
+static bool shouldPatchCsrSharedBuffers = false;
+
+// Tahoe 25G342: select the already initialized public GAP address instead of
+// an unprogrammed random address. Opt-in workaround for this CSR USB dongle.
+// The complete instruction sequence is deliberately exact, without wildcards.
+static const uint8_t kCsrPublicAddressOriginal[] = {
+    0x34, 0x01, 0x0F, 0xB6, 0xC0, 0x8D, 0x3C, 0x40,
+    0x48, 0x8D, 0x0D, 0xC2, 0x03, 0x00, 0x00,
+    0xBE, 0x01, 0x00, 0x00, 0x00
+};
+static const uint8_t kCsrPublicAddressPatched[] = {
+    0x34, 0x01, 0x0F, 0xB6, 0xC0, 0x31, 0xFF, 0x90,
+    0x48, 0x8D, 0x0D, 0xC2, 0x03, 0x00, 0x00,
+    0xBE, 0x01, 0x00, 0x00, 0x00
+};
 
 static constexpr size_t kBoardIdSize = sizeof("Mac-F60DEB81FF30ACF6");
 static constexpr size_t kBoardIdSizeLegacy = sizeof("Mac-F22586C8");
+
+// Tahoe 25G342: the native LE L2CAP scheduler queries zero dedicated LE
+// buffers even when CSR uses a shared ACL/LE pool. Use the shared total and
+// available-slot getters, preserving the LE connection count and all flow
+// control/completion accounting. Opt-in only for the diagnosed CSR adapter.
+static const uint8_t kCsrSharedBuffersOriginal[] = {
+    0xE8, 0x5A, 0x75, 0xFA, 0xFF, 0x41, 0x89, 0xC5,
+    0xE8, 0x79, 0xF7, 0xF9, 0xFF, 0x41, 0x89, 0xC7,
+    0xBF, 0x02, 0x00, 0x00, 0x00, 0xE8, 0xDF, 0x87, 0xFA, 0xFF
+};
+static const uint8_t kCsrSharedBuffersPatched[] = {
+    0xE8, 0xD7, 0x74, 0xFA, 0xFF, 0x41, 0x89, 0xC5,
+    0xE8, 0x79, 0xF7, 0xF9, 0xFF, 0x41, 0x89, 0xC7,
+    0xBF, 0x00, 0x00, 0x00, 0x00, 0xE8, 0xDF, 0x87, 0xFA, 0xFF
+};
 
 static const char boardIdsWithUSBBluetooth[][kBoardIdSize] = {
     "Mac-F60DEB81FF30ACF6",
@@ -305,6 +336,16 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                 searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
+            if (shouldPatchCsrSharedBuffers &&
+                KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
+                    kCsrSharedBuffersOriginal, sizeof(kCsrSharedBuffersOriginal),
+                    kCsrSharedBuffersPatched, sizeof(kCsrSharedBuffersPatched)))
+                SYSLOG(MODULE_SHORT, "CSR workaround: selected shared LE transmit buffers");
+            if (shouldPatchCsrPublicAddress &&
+                KernelPatcher::findAndReplace(const_cast<void *>(data), PAGE_SIZE,
+                    kCsrPublicAddressOriginal, sizeof(kCsrPublicAddressOriginal),
+                    kCsrPublicAddressPatched, sizeof(kCsrPublicAddressPatched)))
+                SYSLOG(MODULE_SHORT, "CSR workaround: selected native public LE address");
             searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
             searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
@@ -368,6 +409,9 @@ static void pluginStart() {
         shouldPatchA2DPCheck = checkKernelArgument("-btlfxa2dpcheck");
         if (shouldPatchA2DPCheck)
             SYSLOG(MODULE_SHORT, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
+        shouldPatchCsrPublicAddress = getKernelVersion() == static_cast<KernelVersion>(25) &&
+            getKernelMinorVersion() == 6 && checkKernelArgument("-btlfxcsrpublic");
+        shouldPatchCsrSharedBuffers = shouldPatchCsrPublicAddress && checkKernelArgument("-btlfxcsrshared");
         KernelPatcher::RouteRequest csRoute = KernelPatcher::RouteRequest("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
         if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
             SYSLOG(MODULE_SHORT, "failed to route cs validation pages");
