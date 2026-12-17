@@ -3,6 +3,8 @@
 //  BrcmPatchRAM
 //
 //  Created by Dhinak G on 6/11/21.
+//  2026-12-17: Track patched VM pages and invalidate their cached
+//  copies before adjacent faults on Sequoia 24H326. See PageGuard.hpp.
 //
 
 
@@ -12,9 +14,120 @@
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_version.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
+#include <sys/ubc.h>
+#include <sys/vnode.h>
+#include "PageGuard.hpp"
 
 
 #define MODULE_SHORT "btlfx"
+
+namespace PageGuard {
+static FilePages blueTool, bluetoothd;
+static IOSimpleLock *lock;
+static mach_vm_address_t originalPagein;
+static decltype(&ubc_msync) invalidate;
+static decltype(&vnode_vid) generation;
+static bool enabled;
+static thread_call_t publishCall;
+static uint32_t evictions, errors;
+
+// IORegistry updates may allocate. Keep them off the pager and validation paths.
+static void publish(thread_call_param_t context, thread_call_param_t) {
+    auto instance = static_cast<IOService *>(context);
+    instance->setProperty("CacheGuardActive", __atomic_load_n(&enabled, __ATOMIC_ACQUIRE));
+    instance->setProperty("CacheInvalidations", __atomic_load_n(&evictions, __ATOMIC_RELAXED), 32);
+    instance->setProperty("CacheErrors", __atomic_load_n(&errors, __ATOMIC_RELAXED), 32);
+}
+
+static void schedulePublish() {
+    auto call = __atomic_load_n(&publishCall, __ATOMIC_ACQUIRE);
+    if (call)
+        thread_call_enter(call);
+}
+
+static void record(FilePages &file, vnode_t vp, uint64_t offset) {
+    if (!__atomic_load_n(&enabled, __ATOMIC_ACQUIRE))
+        return;
+    const auto vid = generation(vp);
+    IOSimpleLockLock(lock);
+    file.record(vp, vid, offset);
+    IOSimpleLockUnlock(lock);
+}
+
+// A NULL UPL means the filesystem still has to collect its pages. In that
+// case XNU passes the required page as a relative offset in the read cluster.
+// Never invalidate pages in a pre-existing UPL or while holding our lock.
+static void evictNeighbours(FilePages &file, vnode_t vp, vm_object_offset_t start,
+                            upl_size_t size, upl_offset_t required) {
+    const auto vid = generation(vp);
+    uint64_t pages[maxPages];
+    IOSimpleLockLock(lock);
+    // Never wait on another invalidation while holding a pager reference.
+    const auto count = file.invalidating ? 0U : file.neighbours(vp, vid, start, size, required, pages);
+    if (count)
+        file.invalidating = true;
+    IOSimpleLockUnlock(lock);
+    if (!count)
+        return;
+    for (unsigned i = 0; i < count; ++i) {
+        const auto offset = static_cast<off_t>(pages[i]);
+        const auto status = invalidate(vp, offset, offset + PAGE_SIZE, nullptr, UBC_INVALIDATE);
+        __atomic_fetch_add(status ? &errors : &evictions, 1U, __ATOMIC_RELAXED);
+    }
+    IOSimpleLockLock(lock);
+    file.invalidating = false;
+    IOSimpleLockUnlock(lock);
+    schedulePublish();
+}
+
+static int pagein(vnode_t vp, upl_t upl, upl_offset_t required, vm_object_offset_t start,
+                  upl_size_t size, int flags, int *error) {
+    if (vp && !upl) {
+        if (vp == __atomic_load_n(&bluetoothd.node, __ATOMIC_ACQUIRE))
+            evictNeighbours(bluetoothd, vp, start, size, required);
+        else if (vp == __atomic_load_n(&blueTool.node, __ATOMIC_ACQUIRE))
+            evictNeighbours(blueTool, vp, start, size, required);
+    }
+    return FunctionCast(pagein, originalPagein)(vp, upl, required, start, size, flags, error);
+}
+
+static bool requested() {
+    return checkKernelArgument("-btlfxapfs") && !checkKernelArgument("-btlfxnoevict") &&
+           !checkKernelArgument("-x");
+}
+
+static void install(KernelPatcher &patcher) {
+    if (getKernelVersion() != KernelVersion::Sequoia || getKernelMinorVersion() != 6 || !requested())
+        return;
+    constexpr char target[] = "Darwin Kernel Version 24.6.0: Fri Nov 20 15:31:39 PST 2026; root:xnu-11417.140.69.714.21~3/RELEASE_X86_64";
+    auto version = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_version"));
+    if (!version || strcmp(version, target) != 0) {
+        patcher.clearError();
+        SYSLOG(MODULE_SHORT, "APFS guard skipped: unmatched kernel build");
+        return;
+    }
+    invalidate = reinterpret_cast<decltype(invalidate)>(patcher.solveSymbol(KernelPatcher::KernelID, "_ubc_msync"));
+    generation = reinterpret_cast<decltype(generation)>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_vid"));
+    if (!invalidate || !generation || !(lock = IOSimpleLockAlloc())) {
+        patcher.clearError();
+        SYSLOG(MODULE_SHORT, "APFS guard unavailable");
+        return;
+    }
+    KernelPatcher::RouteRequest request("_vnode_pagein", pagein, originalPagein);
+    if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
+        patcher.clearError();
+        IOSimpleLockFree(lock);
+        lock = nullptr;
+        SYSLOG(MODULE_SHORT, "failed to install APFS guard");
+        return;
+    }
+    __atomic_store_n(&enabled, true, __ATOMIC_RELEASE);
+    schedulePublish();
+    SYSLOG(MODULE_SHORT, "24H326 APFS guard enabled");
+}
+} // namespace PageGuard
 
 
 class EXPORT BlueToolFixup : public IOService {
@@ -37,6 +150,16 @@ bool BlueToolFixup::start(IOService *provider) {
         return false;
     }
     setProperty("VersionInfo", kextVersion);
+    if (PageGuard::requested()) {
+        setProperty("CacheGuardBuild", "24H326");
+        auto call = thread_call_allocate(PageGuard::publish, this);
+        if (call) {
+            // The service and Lilu callbacks live until shutdown.
+            retain();
+            __atomic_store_n(&PageGuard::publishCall, call, __ATOMIC_RELEASE);
+            PageGuard::schedulePublish();
+        }
+    }
     registerService();
     
     return true;
@@ -254,27 +377,29 @@ static mach_vm_address_t orig_cs_validate {};
 
 #pragma mark - Kernel patching code
 
-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
-    if (KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
+static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
+    const bool matched = KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize);
+    if (matched)
         DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
+    return matched;
 }
 
 template <size_t findSize, size_t replaceSize, typename T>
-static inline void searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
-    searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
+static inline bool searchAndPatch(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&patch)[replaceSize]) {
+    return searchAndPatch(haystack, haystackSize, path, needle, findSize * sizeof(T), patch, replaceSize * sizeof(T));
 }
 
-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
-    if (KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize))
+static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
+    const bool matched = KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, replaceMaskSize);
+    if (matched)
         DBGLOG(MODULE_SHORT, "found string to patch at %s!", path);
+    return matched;
 }
 
 template <size_t findSize, size_t findMaskSize, size_t replaceSize, size_t replaceMaskSize, typename T>
-static inline void searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
-    searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
+static inline bool searchAndPatchWithMask(const void *haystack, size_t haystackSize, const char *path, const T (&needle)[findSize], const T (&findMask)[findMaskSize], const T (&patch)[replaceSize], const T (&patchMask)[replaceMaskSize]) {
+    return searchAndPatchWithMask(haystack, haystackSize, path, needle, findSize * sizeof(T), findMask, findMaskSize * sizeof(T), patch, replaceSize * sizeof(T), patchMask, replaceMaskSize * sizeof(T));
 }
-
-
 
 
 static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSize, const char *path, const char *name, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t replaceMaskSize) {
@@ -299,24 +424,27 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
     static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
     if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
+        bool matched = false;
         if (strcmp(path + dirLength, "BlueTool") == 0) {
-            searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
+            matched |= searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
             if (shouldPatchBoardId)
-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+                matched |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+            if (matched)
+                PageGuard::record(PageGuard::blueTool, vp, page_offset);
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
-            searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
-            searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+            matched |= searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
+            matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
+                matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
             if (getKernelVersion() >= KernelVersion::Sequoia)
-                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+                matched |= searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
             if (shouldPatchNvramCheck)
-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
+                matched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
             if (shouldPatchBoardId)
-                searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+                matched |= searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
             if (shouldPatchAddress)
-                searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
+                matched |= searchAndPatchWithMask(data, PAGE_SIZE, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched, kSkipAddressCheckMask);
             if (shouldPatchA2DPCheck) {
                 bool patched = false;
                 
@@ -329,11 +457,14 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
                     patched |= searchAndPatchNamedWithMask(data, PAGE_SIZE, path, "fast-connect A2DP BT-clock gate (macOS 12/13)", kFastConnectA2DPGateOriginal12_0, kFastConnectA2DPGateMask12_0, kFastConnectA2DPGatePatched12_0, kFastConnectA2DPGateMask12_0);
                 }
 
+                matched |= patched;
                 if (!patched && !loggedA2DPCheckMiss) {
                     loggedA2DPCheckMiss = true;
                     SYSLOG(MODULE_SHORT, "[a2dpcheck] enabled for bluetoothd, but no known FastConnect Gate pattern was seen yet");
                 }
             }
+            if (matched)
+                PageGuard::record(PageGuard::bluetoothd, vp, page_offset);
         }
     }
 }
@@ -369,8 +500,11 @@ static void pluginStart() {
         if (shouldPatchA2DPCheck)
             SYSLOG(MODULE_SHORT, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
         KernelPatcher::RouteRequest csRoute = KernelPatcher::RouteRequest("_cs_validate_page", patched_cs_validate_page, orig_cs_validate);
-        if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
+        if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1)) {
             SYSLOG(MODULE_SHORT, "failed to route cs validation pages");
+            return;
+        }
+        PageGuard::install(patcher);
     });
 }
 
