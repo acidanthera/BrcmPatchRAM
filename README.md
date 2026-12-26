@@ -183,6 +183,10 @@ It is recommended to do it through OpenCore NVRAM section. On macOS 14 and older
 
 On macOS 14 and newer, `BlueToolFixup` no longer automatically patches `board-id` for USB Bluetooth support; add `-btlfxboardid` to boot arguments if your SMBIOS requires it.
 
+On macOS 26, `-btlfxnative` opts in to native handling of an Apple BCM20703A2 USB controller (`05ac:8296`, class `ef/02/01`). When this device is published before the first BlueTool or bluetoothd page and no conflicting controller has been observed, BlueToolFixup leaves both executables unchanged. This avoids dirtying file-backed pages that APFS may subsequently verify.
+
+Use this only on a single-controller system. The decision is fixed for the boot, including after hot-plug or sleep. An unknown or late controller retains standard patching. Explicit board-ID, address, NVRAM and A2DP workarounds take precedence. Check `ioreg -rc BlueToolFixup -d1 -l` for `NativeUSBMode` after Bluetooth starts. Only `native` confirms activation. Remove the argument and reboot to restore normal behavior.
+
 ### Supported Devices
 
 BrcmPatchRAM supports any Broadcom USB bluetooth device based on the BCM20702 chipset (possibly other chipsets are supported also, but this has not been tested).

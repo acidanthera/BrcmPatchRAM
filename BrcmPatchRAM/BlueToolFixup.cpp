@@ -12,16 +12,50 @@
 #include <Headers/kern_util.hpp>
 #include <Headers/kern_version.hpp>
 #include <Headers/kern_devinfo.hpp>
+#include <libkern/c++/OSSerialize.h>
+#include "NativeBluetooth.hpp"
 
 
 #define MODULE_SHORT "btlfx"
 
 
+static NativeBluetooth nativeUSB;
+static bool nativeRequested;
+
+static uint32_t usbNumber(IOService *usb, const char *key) {
+    auto property = usb->copyProperty(key);
+    auto number = OSDynamicCast(OSNumber, property);
+    auto value = number ? number->unsigned32BitValue() : UINT32_MAX;
+    OSSafeReleaseNULL(property);
+    return value;
+}
+
+static bool usbPublished(void *, void *, IOService *usb, IONotifier *) {
+    if (!nativeUSB.observing())
+        return true;
+    nativeUSB.observe(usbNumber(usb, "idVendor"), usbNumber(usb, "idProduct"),
+                      usbNumber(usb, "bDeviceClass"), usbNumber(usb, "bDeviceSubClass"),
+                      usbNumber(usb, "bDeviceProtocol"));
+    return true;
+}
+
+// Read the decision on demand. Never call IOKit or allocate from the page callback.
+static bool serializeMode(void *, void *, OSSerialize *serializer) {
+    auto mode = OSString::withCString(nativeUSB.status());
+    if (!mode)
+        return false;
+    bool result = mode->serialize(serializer);
+    mode->release();
+    return result;
+}
+
 class EXPORT BlueToolFixup : public IOService {
     OSDeclareDefaultStructors(BlueToolFixup)
+    IONotifier *usbNotifier {nullptr};
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
 };
 
 OSDefineMetaClassAndStructors(BlueToolFixup, IOService)
@@ -36,12 +70,33 @@ bool BlueToolFixup::start(IOService *provider) {
         SYSLOG("init", "failed to start the parent");
         return false;
     }
+    if (nativeRequested) {
+        auto matching = IOService::serviceMatching("IOUSBHostDevice");
+        if (matching) {
+            usbNotifier = IOService::addMatchingNotification(gIOFirstPublishNotification, matching,
+                                                             usbPublished, nullptr);
+            matching->release();
+        }
+        auto mode = OSSerializer::forTarget(nullptr, serializeMode);
+        if (mode) {
+            setProperty("NativeUSBMode", mode);
+            mode->release();
+        }
+    }
     setProperty("VersionInfo", kextVersion);
     registerService();
     
     return true;
 }
 
+
+void BlueToolFixup::stop(IOService *provider) {
+    if (usbNotifier) {
+        usbNotifier->remove();
+        usbNotifier = nullptr;
+    }
+    IOService::stop(provider);
+}
 
 #pragma mark - Patches
 
@@ -299,12 +354,17 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
     static constexpr size_t dirLength = sizeof("/usr/sbin/")-1;
     if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
-        if (strcmp(path + dirLength, "BlueTool") == 0) {
+        const bool blueTool = strcmp(path + dirLength, "BlueTool") == 0;
+        if (!blueTool && strcmp(path + dirLength, "bluetoothd") != 0)
+            return;
+        if (nativeRequested && nativeUSB.useNative())
+            return;
+        if (blueTool) {
             searchAndPatch(data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
             if (shouldPatchBoardId)
                 searchAndPatch(data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
         }
-        else if (strcmp(path + dirLength, "bluetoothd") == 0) {
+        else {
             searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
             searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
@@ -346,6 +406,9 @@ static void pluginStart() {
     // There is no point in routing cs_validate_range, because this kext should only be running on Monterey+
     if (getKernelVersion() < KernelVersion::Monterey)
         return;
+    nativeRequested = NativeBluetooth::eligible(getKernelVersion(), checkKernelArgument("-btlfxnative"),
+        checkKernelArgument("-btlfxboardid") || checkKernelArgument("-btlfxallowanyaddr") ||
+        checkKernelArgument("-btlfxnvramcheck") || checkKernelArgument("-btlfxa2dpcheck"));
     lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
         if (getKernelVersion() >= KernelVersion::Sonoma) {
             shouldPatchBoardId = checkKernelArgument("-btlfxboardid");
