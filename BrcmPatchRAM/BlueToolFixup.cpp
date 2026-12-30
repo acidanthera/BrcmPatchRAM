@@ -259,22 +259,17 @@ static const char boardIdsWithUSBBluetooth[][kBoardIdSize] = {
 
 using t_getMapMin = vm_map_offset_t (*)(vm_map_t);
 using t_getTaskMap = vm_map_t (*)(task_t);
-using t_getBsdtaskInfo = proc_t (*)(task_t);
 using t_vmMapSwitchProtect = void (*)(vm_map_t, boolean_t);
 using t_vmMapReadUser = kern_return_t (*)(vm_map_t, vm_map_address_t, const void *, vm_size_t);
 using t_vmMapWriteUser = kern_return_t (*)(vm_map_t, const void *, vm_map_address_t, vm_size_t);
-using t_csprocDisableEnforcement = void (*)(proc_t);
 using t_taskSetMainThreadQos = void (*)(task_t, thread_t);
 
 static t_getMapMin orgGetMapMin {nullptr};
 static t_getTaskMap orgGetTaskMap {nullptr};
-static t_getBsdtaskInfo orgGetBsdtaskInfo {nullptr};
 static t_vmMapSwitchProtect orgVmMapSwitchProtect {nullptr};
 static t_vmMapReadUser orgVmMapReadUser {nullptr};
 static t_vmMapWriteUser orgVmMapWriteUser {nullptr};
-static t_csprocDisableEnforcement orgCsprocDisableEnforcement {nullptr};
 static mach_vm_address_t orgTaskSetMainThreadQos {0};
-static size_t csFlagsOffset {0};
 
 struct PendingExec {
     thread_t thread;
@@ -345,39 +340,10 @@ static bool searchAndPatchNamedWithMask(const void *haystack, size_t haystackSiz
 #pragma mark - Process VM patching (COW-safe for APFS SSV)
 
 /**
- *  Disables W^X / code-signing kill enforcement on the target process so
- *  vm_protect + vm_map_write_user can create private COW pages in __TEXT
- *  without mutating shared APFS-compressed UBC pages.
+ *  Disables W^X switch-protect on the target vm_map so vm_protect + vm_map_write_user
+ *  can create private COW pages in __TEXT without mutating shared APFS-compressed UBC pages.
  */
-static void disableWxEnforcement(proc_t targetProc, vm_map_t map) {
-    if (targetProc != nullptr) {
-        if (orgCsprocDisableEnforcement) {
-            // macOS 13+ stores p_csflags in read-only proc_ro; use XNU's helper.
-            orgCsprocDisableEnforcement(targetProc);
-        } else if (getKernelVersion() < KernelVersion::Ventura) {
-            auto procRef = reinterpret_cast<ProcRef *>(targetProc);
-            if (csFlagsOffset == 0) {
-                for (size_t off = 0x200; off < 0x400; off += sizeof(uint32_t)) {
-                    auto csOff = off - sizeof(uint8_t[16]) - sizeof(uint32_t) * 2;
-                    auto cpu = getMember<uint32_t>(procRef, off);
-                    auto subcpu = getMember<uint32_t>(procRef, off + sizeof(uint32_t)) & ~CPU_SUBTYPE_MASK;
-                    if ((cpu == CPU_TYPE_X86_64 || cpu == CPU_TYPE_I386) &&
-                        (subcpu == CPU_SUBTYPE_X86_64_ALL || subcpu == CPU_SUBTYPE_X86_64_H) &&
-                        !(getMember<uint32_t>(procRef, csOff) & CS_KILLED)) {
-                        csFlagsOffset = csOff;
-                        break;
-                    }
-                }
-                if (csFlagsOffset == 0)
-                    csFlagsOffset = 0x308;
-            }
-            uint32_t &flags = getMember<uint32_t>(procRef, csFlagsOffset);
-            if (flags & (CS_ENFORCEMENT | CS_KILL | CS_HARD)) {
-                flags &= ~(CS_KILL | CS_HARD | CS_ENFORCEMENT);
-                flags |= CS_DEBUGGED;
-            }
-        }
-    }
+static void disableWxEnforcement(vm_map_t map) {
     if (orgVmMapSwitchProtect)
         orgVmMapSwitchProtect(map, FALSE);
 }
@@ -469,7 +435,7 @@ static bool findTextSegmentRange(vm_map_t map, vm_map_offset_t &textStart, vm_ma
     return found;
 }
 
-static void onProcLoaded(proc_t targetProc, vm_map_t map, bool isBlueTool) {
+static void onProcLoaded(vm_map_t map, bool isBlueTool) {
     const char *path = isBlueTool ? "/usr/sbin/BlueTool" : "/usr/sbin/bluetoothd";
 
     if (!map) {
@@ -507,7 +473,7 @@ static void onProcLoaded(proc_t targetProc, vm_map_t map, bool isBlueTool) {
 
             matchedPages++;
             if (!wxDisabled) {
-                disableWxEnforcement(targetProc, map);
+                disableWxEnforcement(map);
                 wxDisabled = true;
             }
 
@@ -604,8 +570,7 @@ static void taskSetMainThreadQos(task_t task, thread_t main_thread) {
         return;
 
     vm_map_t map = orgGetTaskMap(task);
-    proc_t targetProc = orgGetBsdtaskInfo(task);
-    onProcLoaded(targetProc, map, isBlueTool);
+    onProcLoaded(map, isBlueTool);
 }
 
 
@@ -641,19 +606,15 @@ static void pluginStart() {
 
         orgGetMapMin = reinterpret_cast<t_getMapMin>(patcher.solveSymbol(KernelPatcher::KernelID, "_get_map_min"));
         orgGetTaskMap = reinterpret_cast<t_getTaskMap>(patcher.solveSymbol(KernelPatcher::KernelID, "_get_task_map"));
-        orgGetBsdtaskInfo = reinterpret_cast<t_getBsdtaskInfo>(patcher.solveSymbol(KernelPatcher::KernelID, "_get_bsdtask_info"));
         orgVmMapReadUser = reinterpret_cast<t_vmMapReadUser>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_map_read_user"));
         orgVmMapWriteUser = reinterpret_cast<t_vmMapWriteUser>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_map_write_user"));
         if (patcher.getError() != KernelPatcher::Error::NoError) {
             SYSLOG(MODULE_SHORT, "failed to resolve VM user symbols");
             patcher.clearError();
         }
-        vmSymsReady = orgGetMapMin && orgGetTaskMap && orgGetBsdtaskInfo && orgVmMapReadUser && orgVmMapWriteUser;
+        vmSymsReady = orgGetMapMin && orgGetTaskMap && orgVmMapReadUser && orgVmMapWriteUser;
 
         orgVmMapSwitchProtect = reinterpret_cast<t_vmMapSwitchProtect>(patcher.solveSymbol(KernelPatcher::KernelID, "_vm_map_switch_protect"));
-        if (patcher.getError() != KernelPatcher::Error::NoError)
-            patcher.clearError();
-        orgCsprocDisableEnforcement = reinterpret_cast<t_csprocDisableEnforcement>(patcher.solveSymbol(KernelPatcher::KernelID, "_csproc_disable_enforcement"));
         if (patcher.getError() != KernelPatcher::Error::NoError)
             patcher.clearError();
 
