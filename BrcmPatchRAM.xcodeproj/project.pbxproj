@@ -219,6 +219,7 @@
 		51E2E7F42674FA4F00BBD815 /* plugin_start.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = plugin_start.cpp; sourceTree = "<group>"; };
 		51E67EF62673C7FB00FB6051 /* BlueToolFixup.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BlueToolFixup.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		51E67F042673CA2B00FB6051 /* BlueToolFixup.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = BlueToolFixup.cpp; sourceTree = "<group>"; };
+		2B9FD7A2B0A4375FB1157283 /* NativeBluetooth.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = NativeBluetooth.hpp; sourceTree = "<group>"; };
 		51E67F072673CC4800FB6051 /* BlueToolFixup-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "BlueToolFixup-Info.plist"; sourceTree = "<group>"; };
 		841AD88C1BB3C0350082B7B0 /* BrcmFirmwareData.kext */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BrcmFirmwareData.kext; sourceTree = BUILT_PRODUCTS_DIR; };
 		841AD88E1BB3C0F40082B7B0 /* BrcmFirmwareData-Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = "BrcmFirmwareData-Info.plist"; sourceTree = "<group>"; };
@@ -413,6 +414,7 @@
 			isa = PBXGroup;
 			children = (
 				51E67F042673CA2B00FB6051 /* BlueToolFixup.cpp */,
+				2B9FD7A2B0A4375FB1157283 /* NativeBluetooth.hpp */,
 				D4049E561A3252B1003A1893 /* BrcmFirmwareStore.h */,
 				D4049E551A3252B1003A1893 /* BrcmFirmwareStore.cpp */,
 				841AD8921BB3C1960082B7B0 /* FirmwareData.h */,

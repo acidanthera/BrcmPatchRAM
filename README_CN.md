@@ -170,6 +170,10 @@ IOCatalogue::addDrivers, IOCatalogue::removeDrivers and IOCatalogue::startMatchi
 
 请不要在 macOS 12 或者更新的版本上将它和 `BrcmBluetoothInjector` 一起使用。
 
+在 macOS 26 上，单蓝牙控制器的机器可用 `-btlfxnative` 为 Apple BCM20703A2（USB `05ac:8296`，类别 `ef/02/01`）启用原生模式。若加载 BlueTool 或 bluetoothd 的首个页面前已识别该设备且未观察到其他冲突控制器，BlueToolFixup 会保留两个程序的原始页面，避免后续 APFS 校验失败。
+
+本次启动的选择在睡眠唤醒及热插拔后保持不变。设备未及时识别、型号不匹配或显式请求了主板 ID、地址、NVRAM 或 A2DP 修复时，保留常规补丁。蓝牙启动后运行 `ioreg -rc BlueToolFixup -d1 -l`，仅 `NativeUSBMode` 为 `native` 表示已生效。移除参数并重启即可恢复原行为。
+
 ### 支持的设备
 
 `BrcmPatchRAM`支持任何基于BCM20702芯片组的Broadcom USB蓝牙设备（可能也支持其他芯片组，但是尚未经过测试）。
