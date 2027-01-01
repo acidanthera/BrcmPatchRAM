@@ -306,7 +306,11 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
             searchAndPatch(data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
-            searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+            /* On macOS 15.4+ (Sequoia/Tahoe) this legacy pattern matches three
+             * unrelated places in bluetoothd and corrupts code.  The dedicated
+             * 15.4 pattern below covers this check instead. */
+            if (getKernelVersion() < KernelVersion::Sequoia)
+                searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
             if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
                 searchAndPatch(data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
             if (getKernelVersion() >= KernelVersion::Sequoia)
