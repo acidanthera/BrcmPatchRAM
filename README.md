@@ -183,6 +183,10 @@ It is recommended to do it through OpenCore NVRAM section. On macOS 14 and older
 
 On macOS 14 and newer, `BlueToolFixup` no longer automatically patches `board-id` for USB Bluetooth support; add `-btlfxboardid` to boot arguments if your SMBIOS requires it.
 
+On macOS Sequoia 15.8.4 (24H326, x86_64), `-btlfxapfs` opts into an experimental workaround for [APFS verification failures during Bluetooth page-ins](https://github.com/acidanthera/bugtracker/issues/2575). It hooks the system page-in path and invalidates tracked neighbouring pages in `bluetoothd` and `BlueTool` before APFS reads the block. The guard requires an exact kernel match. Remove the argument or use `-btlfxnoevict` and reboot to disable it.
+
+Check `ioreg -r -c BlueToolFixup -d 1 -l -w0` for `CacheGuardActive`. The `CacheInvalidations` and `CacheErrors` counters report successful and failed invalidation calls.
+
 ### Supported Devices
 
 BrcmPatchRAM supports any Broadcom USB bluetooth device based on the BCM20702 chipset (possibly other chipsets are supported also, but this has not been tested).
